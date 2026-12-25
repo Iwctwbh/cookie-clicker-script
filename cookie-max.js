@@ -38,7 +38,7 @@
     else if (b.nextElementSibling !== auto) b.after(auto);
     b.style.visibility = 'visible';
     b.textContent = g.buyMode === 1 ? (running ? '停止' : 'MAX') : '全部';
-    b.title = g.buyMode === 1 ? '按每块饼干带来的新增 CpS 自动购买建筑和升级' : '全部出售';
+    b.title = g.buyMode === 1 ? '按生产和点击的综合收益购买建筑和升级' : '全部出售';
   }
   function bulk(id) {
     const result = original.call(g, id);
@@ -46,12 +46,39 @@
     paint();
     return result;
   }
+  // 只统计游戏接受的点击，忽略被限速的调用。
+  let since = performance.now(), clicks = g.cookieClicks, rate = 0;
+  function clickRate() {
+    const now = performance.now(), elapsed = now - since;
+    const n = g.cookieClicks - clicks;
+    if (!Number.isFinite(n)) return 0;
+    if (elapsed >= 750 || n < 0) {
+      rate = Math.max(0, n) * 1000 / Math.max(1, elapsed);
+      since = now;
+      clicks = g.cookieClicks;
+    }
+    return rate || Math.min(50, n * 1000 / Math.max(20, elapsed));
+  }
+  // 沿着增益过期时间线，求从 start 开始赚到 amount 的时刻。
+  function reach(ends, rates, start, amount) {
+    if (amount <= 0) return start;
+    for (let i = 0; i < ends.length; i++) {
+      if (ends[i] <= start) continue;
+      if (rates[i] > 0) {
+        const seconds = amount / rates[i];
+        if (seconds <= ends[i] - start) return start + seconds;
+        amount -= rates[i] * (ends[i] - start);
+      }
+      start = ends[i];
+    }
+    return Infinity;
+  }
   // 同步试算。使用建筑副本，禁用试算中的成就、模组回调和糖块计时。
-  function best(budget) {
+  function best(budget, automatic, frequency) {
     const sim = Object.assign(Object.create(g), {
       Objects: {}, Upgrades: Object.create(g.Upgrades),
       cookiesPsByType: {}, cookiesMultByType: {},
-      Win() {}, computeLumpTimes() {}, mouseCps: () => 0,
+      Win() {}, computeLumpTimes() {},
       runModHookOnValue: (_, value) => value
     });
     sim.ObjectsById = g.ObjectsById.map(o => sim.Objects[o.name] = Object.create(o));
@@ -69,17 +96,29 @@
       if (!u.unlocked || u.bought || !['','cookie'].includes(u.pool) ||
           u.priceLumps || u.lasting || u.clickFunction || u.choicesFunction ||
           u.toggleInto || u.isVaulted?.() || g.vault?.includes(u.id) ||
-          !u.canBuy()) continue;
+          (!u.canBuy() && (!automatic || u.canBuyFunc || u.getPrice() <= budget))) continue;
       options.push([u, true, u.getPrice()]);
     }
+    const buffs = Object.entries(g.buffs || {});
+    const ends = automatic ? [...new Set(buffs.map(([, b]) => b.time / g.fps)
+      .filter(t => t > 0 && Number.isFinite(t)))].sort((a,b) => a-b) : [];
+    ends.push(Infinity);
+    const phases = ends.map((_, i) => Object.fromEntries(buffs.filter(([, b]) =>
+      automatic && (!i || b.time / g.fps > ends[i-1]))));
     let winner;
     try {
       window.Game = sim;
       if (window.Game !== sim) throw Error('无法隔离游戏试算');
-      const cps = () => { sim.CalculateGains(); return sim.unbuffedCps; };
-      const base = cps();
+      const income = () => phases.map(phase => {
+        sim.buffs = phase;
+        sim.CalculateGains();
+        return sim.cookiesPs * (1 - sim.cpsSucked) + sim.computedMouseCps * frequency;
+      });
+      const base = income();
       for (const [item, upgrade, price] of options) {
-        if (!(price >= 0 && price <= budget)) continue;
+        if (!Number.isFinite(price) || price < 0 || (!automatic && price > budget)) continue;
+        const wait = reach(ends, base, 0, price - budget);
+        if (!Number.isFinite(wait) || wait > winner?.time) continue;
         const obj = sim.ObjectsById[item.id];
         if (upgrade) {
           sim.Upgrades[item.name] = Object.assign(Object.create(item), {bought: 1});
@@ -88,7 +127,7 @@
           obj.amount++;
           sim.BuildingsOwned++;
         }
-        const gain = cps() - base;
+        const gains = income().map((value, i) => value - base[i]);
         if (upgrade) {
           delete sim.Upgrades[item.name];
           sim.UpgradesOwned--;
@@ -96,10 +135,12 @@
           obj.amount--;
           sim.BuildingsOwned--;
         }
-        if (!Number.isFinite(gain) || gain <= 0) continue;
-        const score = price ? gain / price : Infinity;
-        if (!winner || score > winner.score || (score === winner.score && gain > winner.gain))
-          winner = {item, upgrade, price, score, gain};
+        if (!gains.some(v => v > 0 && Number.isFinite(v))) continue;
+        const time = reach(ends, gains, wait, price);
+        const gain = gains[gains.length - 1];
+        if (Number.isFinite(time) && (!winner || time < winner.time ||
+            (time === winner.time && gain > winner.gain)))
+          winner = {item, upgrade, price, time, wait, gain};
       }
     } finally { window.Game = g; }
     return winner;
@@ -112,15 +153,22 @@
     paint();
     let budget = g.cookies, count = 0, start = performance.now();
     const log = new Map();
+    const frequency = clickRate();
+    if (automatic) auto.title = '自动购买已开启，点击关闭';
     try {
       while (!stopped && g.buyMode === 1 && !g.promptOn &&
              !g.OnAscend && !g.AscendTimer && window.Game === g) {
         if (g.upgradesToRebuild) g.RebuildUpgrades();
-        const pick = best(Math.min(budget, g.cookies));
+        const pick = best(Math.min(budget, g.cookies), automatic, frequency);
         if (!pick) break;
+        if (pick.wait > 0) {
+          auto.title = `攒钱购买 ${pick.item.dname || pick.item.name}，预计还需 ${Math.ceil(pick.wait)} 秒。点击关闭`;
+          break;
+        }
         const {item, upgrade, price} = pick;
         if (g.buyMode !== 1 || item.getPrice() !== price || price > g.cookies) break;
         if (upgrade) {
+          if (!item.canBuy()) break;
           item.buy();
           if (!item.bought) break;
         } else {
@@ -159,6 +207,7 @@
   clearInterval(window.autoCookie);
   const timer = window.autoCookie = setInterval(() => {
     for (let i = 0; i < 100; i++) Game.ClickCookie();
+    if (performance.now() - since >= 750) clickRate();
     [...Game.shimmers].forEach(shimmer => shimmer.pop());
   }, 0);
   window.cookieCpsMax = {remove() {
