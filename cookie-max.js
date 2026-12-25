@@ -49,17 +49,21 @@
     return result;
   }
   // 只统计游戏接受的点击，忽略被限速的调用。
-  let since = performance.now(), clicks = g.cookieClicks, rate = 0;
+  let since = performance.now(), clicks = g.cookieClicks;
+  const samples = [{at: since, clicks}];
   function clickRate() {
     const now = performance.now(), elapsed = now - since;
     const n = g.cookieClicks - clicks;
     if (!Number.isFinite(n)) return 0;
     if (elapsed >= 750 || n < 0) {
-      rate = Math.max(0, n) * 1000 / Math.max(1, elapsed);
+      if (n < 0 || elapsed > 15000 || (n === 0 && elapsed >= 1500)) samples.length = 0;
       since = now;
       clicks = g.cookieClicks;
+      samples.push({at: now, clicks});
+      while (samples.length > 1 && now - samples[0].at > 15000) samples.shift();
     }
-    return rate || Math.min(50, n * 1000 / Math.max(20, elapsed));
+    const first = samples[0];
+    return Math.min(50, (g.cookieClicks - first.clicks) * 1000 / Math.max(20, now - first.at));
   }
   // 沿着增益过期时间线，求从 start 开始赚到 amount 的时刻。
   function reach(ends, rates, start, amount) {
@@ -133,6 +137,23 @@
     }
     // 同一层内，购买集合相同的路线共享产量，余额和购买时刻仍各自计算。
     const rateCache = new Map();
+    // 等到实际买得起时，限时折扣可能已结束。
+    function quote(state, option, target) {
+      let at = state.at, balance = state.balance;
+      for (let i = ends.findIndex(end => end > at); i < ends.length; i++) {
+        sim.buffs = phases[i];
+        const price = !state.first && i === 0 ? option.price : target.getPrice();
+        if (!Number.isFinite(price) || price < 0) return;
+        if (price <= balance) return {price, wait: at, balance: balance - price};
+        if (!automatic) return;
+        const rate = state.rates[i];
+        const wait = rate > 0 ? at + (price - balance) / rate : Infinity;
+        if (wait < ends[i]) return {price, wait, balance: 0};
+        if (!Number.isFinite(ends[i])) return;
+        balance += rate * (ends[i] - at);
+        at = ends[i];
+      }
+    }
     function expand(state, horizon) {
       const choices = [];
       for (const option of options) {
@@ -140,11 +161,9 @@
         if (upgrade && sim.Has(item.name)) continue;
         if (unlock && sim.ObjectsById[unlock.id].amount < unlock.count) continue;
         const target = upgrade ? item : sim.ObjectsById[item.id];
-        sim.buffs = phases[ends.findIndex(end => end > state.at)];
-        const price = state.first ? target.getPrice() : option.price;
-        if (!Number.isFinite(price) || price < 0 || (!automatic && price > budget)) continue;
-        const wait = reach(ends, state.rates, state.at, price - state.balance);
-        if (!Number.isFinite(wait) || wait >= horizon) continue;
+        const offer = quote(state, option, target);
+        if (!offer || offer.wait >= horizon) continue;
+        const {price, wait, balance} = offer;
         const step = {item, upgrade, price, wait};
         const ids = [...state.ids, (upgrade ? 'u' : 'b') + item.id].sort();
         const key = ids.join(',');
@@ -159,7 +178,7 @@
         if (!gains.some((gain, i) => ends[i] > wait && gain > 0 && Number.isFinite(gain))) continue;
         const time = reach(ends, gains, wait, price);
         choices.push({ ...step, ids, key, parent: state, rates, gains, time, first: state.first || step,
-          at: wait, balance: Math.max(0, state.balance - price) });
+          at: wait, balance });
       }
       return choices;
     }
@@ -171,8 +190,9 @@
     let bestScore = 0, winner = fastest;
     // 每层最多展开五条不同路线，避免搜索量随深度指数增长。
     const deadline = performance.now() + 35;
-    let layer = roots;
+    let layer = roots, searched = 0;
     for (let depth = 1; depth <= depthLimit && layer.length; depth++) {
+      searched = depth;
       const unique = new Map();
       for (const step of layer) {
         if (step.wait >= horizon) continue;
@@ -199,7 +219,10 @@
       layer = [];
       rateCache.clear();
       for (const state of paths) {
-        if (performance.now() >= deadline) break;
+        if (performance.now() >= deadline) {
+          layer = [];
+          break;
+        }
         const route = [];
         for (let node = state; node.parent; node = node.parent) route.push(node);
         for (const step of route) apply(step, 1);
@@ -207,24 +230,57 @@
         for (const step of route) apply(step, -1);
       }
     }
-    return { ...winner.first, forecast: {winner, horizon, ends} };
+    // 有限搜索可能漏掉一笔可以提前回本的低价投资。逐个检查能否更早买到目标。
+    let shortcut;
+    if (winner.first.wait > 0 && depthLimit >= 2) {
+      const target = options.find(option => option.item === winner.first.item);
+      const object = target.upgrade ? target.item : sim.ObjectsById[target.item.id];
+      for (const step of roots) {
+        if (step.wait > 0 || step.gains.some(gain => gain < 0)) continue;
+        apply(step, 1);
+        const offer = quote(step, target, object);
+        apply(step, -1);
+        if (offer && offer.wait < (shortcut?.wait ?? winner.first.wait)) {
+          shortcut = {step, wait: offer.wait};
+        }
+      }
+      if (shortcut) {
+        const step = shortcut.step;
+        apply(step, 1);
+        rateCache.clear();
+        const follow = expand(step, horizon).find(next => next.item === target.item);
+        apply(step, -1);
+        if (follow) {
+          follow.net = step.net + value(follow, horizon);
+          winner = follow;
+          searched = Math.max(searched, 2);
+        }
+      }
+    }
+    return { ...winner.first, forecast: {winner, horizon, ends, searched, budget, base} };
   }
-  function logForecast(pick) {
-    const {winner, horizon, ends} = pick.forecast;
+  function logForecast(pick, frequency) {
+    const {winner, horizon, ends, searched, budget, base} = pick.forecast;
     const route = [];
     for (let node = winner; node.parent; node = node.parent) route.push(node);
     route.reverse();
     const now = performance.now();
-    const key = route.map(step => (step.upgrade ? 'u' : 'b') + step.item.id).join(',');
+    const key = (pick.upgrade ? 'u' : 'b') + pick.item.id;
     if (pick.wait > 0 && lastWait?.key === key && now - lastWait.at < 10000) return;
     lastWait = pick.wait > 0 ? {key, at: now} : null;
     const name = pick.item.dname || pick.item.name;
     const action = pick.wait > 0 ? `预计 ${Math.ceil(pick.wait)} 秒后购买` : '立即购买';
     const round = value => Number(value.toPrecision(6));
     console.groupCollapsed(
-      `[AUTO MAX 预测] ${action} ${name} · ${route.length} 步 · ${round(horizon)} 秒后预计净增 ${round(winner.net)} 饼干`
+      `[AUTO MAX 预测] ${action} ${name} · 路线 ${route.length} 步 · 搜索 ${searched}/${depthLimit} 层`
     );
     try {
+      console.log('预测依据', {
+        本轮预算: budget, 首项目标价: pick.price, 还差: Math.max(0, pick.price - budget),
+        每秒有效点击: round(frequency), 当前每秒收入: round(base[0]),
+        增益结束后每秒收入: round(base.at(-1)), 估算窗口秒数: Math.round(horizon),
+        相比全程攒钱预计净增: round(winner.net)
+      });
       console.table(route.map((node, i) => {
         const phase = ends.findIndex(end => end > node.wait);
         return {
@@ -294,7 +350,7 @@
           if (automatic) lastWait = null;
           break;
         }
-        if (automatic) logForecast(pick);
+        if (automatic) logForecast(pick, frequency);
         if (pick.wait > 0) {
           auto.title = `攒钱购买 ${pick.item.dname || pick.item.name}，预计还需 ${Math.ceil(pick.wait)} 秒。点击关闭`;
           break;
