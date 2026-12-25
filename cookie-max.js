@@ -189,7 +189,9 @@
     const horizon = Math.max(120, 2 * fastest.time);
     let bestScore = 0, winner = fastest;
     // 每层最多展开五条不同路线，避免搜索量随深度指数增长。
-    const deadline = performance.now() + 35;
+    const searchStart = performance.now();
+    const deadline = searchStart + 35;
+    let reason = '无可继续路线';
     let layer = roots, searched = 0;
     for (let depth = 1; depth <= depthLimit && layer.length; depth++) {
       searched = depth;
@@ -204,7 +206,15 @@
         const previous = unique.get(step.key);
         if (!previous || step.net > previous.net) unique.set(step.key, step);
       }
-      if (depth === depthLimit || !unique.size || performance.now() >= deadline) break;
+      if (depth === depthLimit) {
+        reason = '达到深度上限';
+        break;
+      }
+      if (!unique.size) break;
+      if (performance.now() >= deadline) {
+        reason = '达到 35ms 时限';
+        break;
+      }
       const viable = [...unique.values()].sort((a, b) => b.net - a.net);
       const paths = new Set(viable.slice(0, 2));
       paths.add(viable.reduce((a, b) => a.time <= b.time ? a : b));
@@ -220,6 +230,7 @@
       rateCache.clear();
       for (const state of paths) {
         if (performance.now() >= deadline) {
+          reason = '达到 35ms 时限';
           layer = [];
           break;
         }
@@ -230,6 +241,7 @@
         for (const step of route) apply(step, -1);
       }
     }
+    const searchMs = performance.now() - searchStart;
     // 有限搜索可能漏掉一笔可以提前回本的低价投资。逐个检查能否更早买到目标。
     let shortcut;
     if (winner.first.wait > 0 && depthLimit >= 2) {
@@ -253,14 +265,20 @@
         if (follow) {
           follow.net = step.net + value(follow, horizon);
           winner = follow;
-          searched = Math.max(searched, 2);
         }
       }
     }
-    return { ...winner.first, forecast: {winner, horizon, ends, searched, budget, base} };
+    return { ...winner.first, forecast: {winner, horizon, ends, searched, budget, base, reason, searchMs} };
+  }
+  const localTime = new Intl.DateTimeFormat('sv-SE', {
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'
+  });
+  function timestamp(ms) {
+    return Number.isFinite(new Date(ms).getTime()) ? localTime.format(ms) : '超出日期范围';
   }
   function logForecast(pick, frequency) {
-    const {winner, horizon, ends, searched, budget, base} = pick.forecast;
+    const {winner, horizon, ends, searched, budget, base, reason, searchMs} = pick.forecast;
     const route = [];
     for (let node = winner; node.parent; node = node.parent) route.push(node);
     route.reverse();
@@ -269,10 +287,13 @@
     if (pick.wait > 0 && lastWait?.key === key && now - lastWait.at < 10000) return;
     lastWait = pick.wait > 0 ? {key, at: now} : null;
     const name = pick.item.dname || pick.item.name;
+    const generated = Date.now();
+    const eta = seconds => timestamp(generated + Math.ceil(seconds) * 1000);
     const action = pick.wait > 0 ? `预计 ${Math.ceil(pick.wait)} 秒后购买` : '立即购买';
     const round = value => Number(value.toPrecision(6));
     console.groupCollapsed(
-      `[AUTO MAX 预测] ${action} ${name} · 路线 ${route.length} 步 · 搜索 ${searched}/${depthLimit} 层`
+      `[AUTO MAX 预测] ${timestamp(generated)} · ${action} ${name} · 路线 ${route.length} 步 · 搜索 ${searched}/${depthLimit} 层 · ${reason}（${searchMs.toFixed(1)}ms）` +
+      (pick.wait > 0 ? ` · 预计执行 ${eta(pick.wait)}` : '')
     );
     try {
       console.log('预测依据', {
@@ -287,6 +308,7 @@
           步骤: i + 1,
           类型: node.upgrade ? '升级' : '建筑',
           项目: node.item.dname || node.item.name,
+          预计购买时间: eta(node.wait),
           '距现在(秒)': round(node.wait),
           价格: round(node.price),
           购买后余额: round(node.balance),
@@ -339,6 +361,7 @@
     paint();
     let budget = g.cookies, count = 0, start = performance.now();
     const log = new Map();
+    const purchases = [];
     const frequency = clickRate();
     if (automatic) auto.title = '自动购买已开启，点击关闭';
     try {
@@ -370,6 +393,7 @@
         budget -= price;
         count++;
         const label = item.dname || item.name;
+        purchases.push({实际购买时间: timestamp(Date.now()), 项目: label, 价格: price});
         log.set(label, (log.get(label) || 0) + 1);
         if (performance.now() - start > 80) {
           await new Promise(resolve => setTimeout(resolve, 0));
@@ -380,7 +404,15 @@
       running = false;
       autoBuying = false;
       if (g.storeBulkButton === bulk) paint();
-      if (!automatic || count > 0) console.table(Object.fromEntries(log));
+      if (!automatic || count > 0) {
+        console.log(`[${automatic ? 'AUTO MAX' : 'MAX'} 执行] ${purchases.at(-1)?.实际购买时间 ?? timestamp(Date.now())} · 已购买 ${count} 件`);
+        console.table(Object.fromEntries(log));
+        if (count) {
+          console.groupCollapsed('逐笔购买时间');
+          console.table(purchases);
+          console.groupEnd();
+        }
+      }
       if (!automatic) {
         g.Popup?.(count ? 'MAX 已购买 ' + count + ' 件' : '没有可购买的增产项目');
       }
