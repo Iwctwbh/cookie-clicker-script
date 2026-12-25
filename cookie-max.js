@@ -21,6 +21,7 @@
     buy(true).catch(err => { setAuto(false); console.error(err); });
   }
   function setAuto(on) {
+    lastWait = null;
     if (autoTimer !== null) clearInterval(autoTimer);
     autoTimer = on ? setInterval(tick, 1000) : null;
     if (!on && autoBuying) stopped = true;
@@ -30,6 +31,7 @@
     if (on) tick();
   }
   auto.onclick = () => setAuto(autoTimer === null);
+  let lastWait = null;
   setAuto(false);
   function paint() {
     const b = button();
@@ -177,7 +179,7 @@
         step.net = step.parent.net + value(step, horizon);
         if (step.net > bestScore) {
           bestScore = step.net;
-          winner = step.first;
+          winner = step;
         }
         const previous = unique.get(step.key);
         if (!previous || step.net > previous.net) unique.set(step.key, step);
@@ -205,7 +207,40 @@
         for (const step of route) apply(step, -1);
       }
     }
-    return winner;
+    return { ...winner.first, forecast: {winner, horizon, ends} };
+  }
+  function logForecast(pick) {
+    const {winner, horizon, ends} = pick.forecast;
+    const route = [];
+    for (let node = winner; node.parent; node = node.parent) route.push(node);
+    route.reverse();
+    const now = performance.now();
+    const key = route.map(step => (step.upgrade ? 'u' : 'b') + step.item.id).join(',');
+    if (pick.wait > 0 && lastWait?.key === key && now - lastWait.at < 10000) return;
+    lastWait = pick.wait > 0 ? {key, at: now} : null;
+    const name = pick.item.dname || pick.item.name;
+    const action = pick.wait > 0 ? `预计 ${Math.ceil(pick.wait)} 秒后购买` : '立即购买';
+    const round = value => Number(value.toPrecision(6));
+    console.groupCollapsed(
+      `[AUTO MAX 预测] ${action} ${name} · ${route.length} 步 · ${round(horizon)} 秒后预计净增 ${round(winner.net)} 饼干`
+    );
+    try {
+      console.table(route.map((node, i) => {
+        const phase = ends.findIndex(end => end > node.wait);
+        return {
+          步骤: i + 1,
+          类型: node.upgrade ? '升级' : '建筑',
+          项目: node.item.dname || node.item.name,
+          '距现在(秒)': round(node.wait),
+          价格: round(node.price),
+          购买后余额: round(node.balance),
+          每秒新增收入: round(node.gains[phase]),
+          每秒总收入: round(node.rates[phase])
+        };
+      }));
+    } finally {
+      console.groupEnd();
+    }
   }
   // 同步试算。使用建筑副本，禁用试算中的成就、模组回调和糖块计时。
   function best(budget, automatic, frequency) {
@@ -255,7 +290,11 @@
              !g.OnAscend && !g.AscendTimer && window.Game === g) {
         if (g.upgradesToRebuild) g.RebuildUpgrades();
         const pick = best(Math.min(budget, g.cookies), automatic, frequency);
-        if (!pick) break;
+        if (!pick) {
+          if (automatic) lastWait = null;
+          break;
+        }
+        if (automatic) logForecast(pick);
         if (pick.wait > 0) {
           auto.title = `攒钱购买 ${pick.item.dname || pick.item.name}，预计还需 ${Math.ceil(pick.wait)} 秒。点击关闭`;
           break;
