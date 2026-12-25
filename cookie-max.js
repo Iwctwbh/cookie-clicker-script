@@ -73,6 +73,118 @@
     }
     return Infinity;
   }
+  function candidates(automatic, budget) {
+    const options = [], seen = new Set();
+    function addUpgrade(item, unlock) {
+      if (!item || seen.has(item.id) || item.bought || !['', 'cookie'].includes(item.pool) ||
+          item.priceLumps || item.lasting || item.clickFunction || item.choicesFunction ||
+          item.toggleInto || item.isVaulted?.() || g.vault?.includes(item.id)) return;
+      const price = item.getPrice();
+      if (unlock) {
+        if (item.unlocked || item.canBuyFunc) return;
+      } else if (!item.unlocked || (!item.canBuy() && (!automatic || item.canBuyFunc || price <= budget))) return;
+      seen.add(item.id);
+      options.push({item, upgrade: true, price, unlock});
+    }
+    for (const item of g.ObjectsById) {
+      if (item.locked) continue;
+      options.push({item, upgrade: false, price: item.getPrice()});
+      if (!automatic) continue;
+      function upcoming(upgrade, count) {
+        if (count > item.amount && count <= item.amount + 2)
+          addUpgrade(upgrade, {id: item.id, count});
+      }
+      for (const upgrade of Object.values(item.tieredUpgrades || {}))
+        upcoming(upgrade, g.Tiers[upgrade.tier].unlock);
+      if (item.name === 'Cursor') {
+        upcoming(g.Upgrades['Reinforced index finger'], 1);
+        upcoming(g.Upgrades['Carpal tunnel prevention cream'], 1);
+        upcoming(g.Upgrades.Ambidextrous, 10);
+      }
+    }
+    for (const item of g.UpgradesInStore) addUpgrade(item);
+    return options;
+  }
+  // 比较同一时刻的净增余额。每笔新增收入从实际买到的时刻开始累计。
+  function plan(sim, options, ends, phases, income, base, budget, automatic) {
+    function apply(step, sign) {
+      if (step.upgrade) {
+        if (sign > 0) sim.Upgrades[step.item.name] = Object.assign(Object.create(step.item), {bought: 1});
+        else delete sim.Upgrades[step.item.name];
+        sim.UpgradesOwned += sign;
+      } else {
+        sim.ObjectsById[step.item.id].amount += sign;
+        sim.BuildingsOwned += sign;
+      }
+    }
+    function value(step, horizon) {
+      let total = -step.price;
+      let start = step.wait;
+      for (let i = 0; i < ends.length && start < horizon; i++) {
+        if (ends[i] <= start) continue;
+        const end = Math.min(ends[i], horizon);
+        total += (end - start) * step.gains[i];
+        start = end;
+      }
+      return total;
+    }
+    function expand(state, horizon) {
+      const choices = [];
+      for (const option of options) {
+        const {item, upgrade, unlock} = option;
+        if (upgrade && sim.Has(item.name)) continue;
+        if (unlock && sim.ObjectsById[unlock.id].amount < unlock.count) continue;
+        const target = upgrade ? item : sim.ObjectsById[item.id];
+        sim.buffs = phases[ends.findIndex(end => end > state.at)];
+        const price = state.first ? target.getPrice() : option.price;
+        if (!Number.isFinite(price) || price < 0 || (!automatic && price > budget)) continue;
+        const wait = reach(ends, state.rates, state.at, price - state.balance);
+        if (!Number.isFinite(wait) || wait >= horizon) continue;
+        const step = {item, upgrade, price, wait};
+        apply(step, 1);
+        const rates = income();
+        apply(step, -1);
+        const gains = rates.map((rate, i) => rate - state.rates[i]);
+        if (!gains.some((gain, i) => ends[i] > wait && gain > 0 && Number.isFinite(gain))) continue;
+        const time = reach(ends, gains, wait, price);
+        choices.push({ ...step, rates, gains, time, first: state.first || step,
+          at: wait, balance: Math.max(0, state.balance - price) });
+      }
+      return choices;
+    }
+    const roots = expand({at: 0, rates: base, balance: budget}, Infinity);
+    roots.sort((a, b) => a.time - b.time || b.gains.at(-1) - a.gains.at(-1));
+    const fastest = roots.find(step => Number.isFinite(step.time));
+    if (!automatic || !fastest) return fastest;
+    const horizon = Math.max(120, 2 * fastest.time);
+    let bestScore = 0, winner = fastest;
+    function search(choices, depth, score) {
+      const viable = choices.filter(step => step.wait < horizon);
+      for (const step of viable) {
+        step.net = score + value(step, horizon);
+        if (step.net > bestScore) {
+          bestScore = step.net;
+          winner = step.first;
+        }
+      }
+      if (depth === 3 || !viable.length) return;
+      // 保留高收益、快回本和低价路径，限制每轮试算开销。
+      viable.sort((a, b) => b.net - a.net);
+      const paths = new Set(viable.slice(0, 2));
+      paths.add(viable.reduce((a, b) => a.time <= b.time ? a : b));
+      paths.add(viable.reduce((a, b) => a.price <= b.price ? a : b));
+      const nearTier = viable.find(step => !step.upgrade && options.some(({unlock}) =>
+        unlock?.id === step.item.id && unlock.count - sim.ObjectsById[unlock.id].amount === 1));
+      if (nearTier) paths.add(nearTier);
+      for (const step of paths) {
+        apply(step, 1);
+        search(expand(step, horizon), depth + 1, step.net);
+        apply(step, -1);
+      }
+    }
+    search(roots, 1, 0);
+    return winner;
+  }
   // 同步试算。使用建筑副本，禁用试算中的成就、模组回调和糖块计时。
   function best(budget, automatic, frequency) {
     const sim = Object.assign(Object.create(g), {
@@ -88,24 +200,13 @@
         buildingTie2: sim.Objects[s.buildingTie2.name]
       }));
     }
-    const options = [];
-    for (const o of g.ObjectsById) {
-      if (!o.locked) options.push([o, false, o.getPrice()]);
-    }
-    for (const u of g.UpgradesInStore) {
-      if (!u.unlocked || u.bought || !['','cookie'].includes(u.pool) ||
-          u.priceLumps || u.lasting || u.clickFunction || u.choicesFunction ||
-          u.toggleInto || u.isVaulted?.() || g.vault?.includes(u.id) ||
-          (!u.canBuy() && (!automatic || u.canBuyFunc || u.getPrice() <= budget))) continue;
-      options.push([u, true, u.getPrice()]);
-    }
+    const options = candidates(automatic, budget);
     const buffs = Object.entries(g.buffs || {});
     const ends = automatic ? [...new Set(buffs.map(([, b]) => b.time / g.fps)
       .filter(t => t > 0 && Number.isFinite(t)))].sort((a,b) => a-b) : [];
     ends.push(Infinity);
     const phases = ends.map((_, i) => Object.fromEntries(buffs.filter(([, b]) =>
       automatic && (!i || b.time / g.fps > ends[i-1]))));
-    let winner;
     try {
       window.Game = sim;
       if (window.Game !== sim) throw Error('无法隔离游戏试算');
@@ -114,36 +215,8 @@
         sim.CalculateGains();
         return sim.cookiesPs * (1 - sim.cpsSucked) + sim.computedMouseCps * frequency;
       });
-      const base = income();
-      for (const [item, upgrade, price] of options) {
-        if (!Number.isFinite(price) || price < 0 || (!automatic && price > budget)) continue;
-        const wait = reach(ends, base, 0, price - budget);
-        if (!Number.isFinite(wait) || wait > winner?.time) continue;
-        const obj = sim.ObjectsById[item.id];
-        if (upgrade) {
-          sim.Upgrades[item.name] = Object.assign(Object.create(item), {bought: 1});
-          sim.UpgradesOwned++;
-        } else {
-          obj.amount++;
-          sim.BuildingsOwned++;
-        }
-        const gains = income().map((value, i) => value - base[i]);
-        if (upgrade) {
-          delete sim.Upgrades[item.name];
-          sim.UpgradesOwned--;
-        } else {
-          obj.amount--;
-          sim.BuildingsOwned--;
-        }
-        if (!gains.some(v => v > 0 && Number.isFinite(v))) continue;
-        const time = reach(ends, gains, wait, price);
-        const gain = gains[gains.length - 1];
-        if (Number.isFinite(time) && (!winner || time < winner.time ||
-            (time === winner.time && gain > winner.gain)))
-          winner = {item, upgrade, price, time, wait, gain};
-      }
+      return plan(sim, options, ends, phases, income, income(), budget, automatic);
     } finally { window.Game = g; }
-    return winner;
   }
   async function buy(automatic = false) {
     if (running) { stopped = true; return; }
@@ -225,4 +298,3 @@
   }};
   paint();
 })();
-
