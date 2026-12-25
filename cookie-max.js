@@ -79,7 +79,7 @@
     }
     return Infinity;
   }
-  let depthLimit = 10;
+  let depthLimit = 30;
   function candidates(automatic, budget) {
     const options = [], seen = new Set();
     function addUpgrade(item, unlock) {
