@@ -98,7 +98,7 @@
       options.push({item, upgrade: false, price: item.getPrice()});
       if (!automatic) continue;
       function upcoming(upgrade, count) {
-        if (count > item.amount && count < item.amount + depthLimit)
+        if (count > item.amount)
           addUpgrade(upgrade, {id: item.id, count});
       }
       for (const upgrade of Object.values(item.tieredUpgrades || {}))
@@ -113,7 +113,10 @@
     return options;
   }
   // 比较同一时刻的净增余额。每笔新增收入从实际买到的时刻开始累计。
-  function plan(sim, options, ends, phases, income, base, budget, automatic) {
+  function* plan(sim, options, ends, phases, income, base, budget, automatic) {
+    const searchStart = performance.now();
+    const deadline = searchStart + 1000;
+    const maxDepth = depthLimit;
     function apply(step, sign) {
       if (step.upgrade) {
         if (sign > 0) sim.Upgrades[step.item.name] = Object.assign(Object.create(step.item), {bought: 1});
@@ -154,9 +157,9 @@
         at = ends[i];
       }
     }
-    function expand(state, horizon) {
+    function expand(state, horizon, choicesToTest = options, allowZero = false) {
       const choices = [];
-      for (const option of options) {
+      for (const option of choicesToTest) {
         const {item, upgrade, unlock} = option;
         if (upgrade && sim.Has(item.name)) continue;
         if (unlock && sim.ObjectsById[unlock.id].amount < unlock.count) continue;
@@ -175,26 +178,67 @@
           rateCache.set(key, rates);
         }
         const gains = rates.map((rate, i) => rate - state.rates[i]);
-        if (!gains.some((gain, i) => ends[i] > wait && gain > 0 && Number.isFinite(gain))) continue;
+        if (!allowZero && !gains.some((gain, i) => ends[i] > wait && gain > 0 && Number.isFinite(gain))) continue;
         const time = reach(ends, gains, wait, price);
         choices.push({ ...step, ids, key, parent: state, rates, gains, time, first: state.first || step,
           at: wait, balance });
       }
       return choices;
     }
-    const roots = expand({at: 0, rates: base, balance: budget, ids: [], net: 0}, Infinity);
+    const initial = {at: 0, rates: base, balance: budget, ids: [], net: 0};
+    const roots = expand(initial, Infinity);
     roots.sort((a, b) => a.time - b.time || b.gains.at(-1) - a.gains.at(-1));
     const fastest = roots.find(step => Number.isFinite(step.time));
     if (!automatic || !fastest) return fastest;
     const horizon = Math.max(120, 2 * fastest.time);
     let bestScore = 0, winner = fastest;
+    // 把每种建筑的下一档升级直接送入首层。保留逐笔节点供计价、回放和日志使用。
+    function* bundles() {
+      const completed = [];
+      for (const building of options) {
+        if (building.upgrade) continue;
+        const targets = options.filter(o => o.unlock?.id === building.item.id)
+          .sort((a, b) => a.unlock.count - b.unlock.count);
+        if (!targets.length) continue;
+        const count = targets[0].unlock.count - building.item.amount;
+        let state = initial, cost = 0;
+        const applied = [];
+        try {
+          for (let i = 0; i < count; i++) {
+            if (performance.now() >= deadline) return completed;
+            const [next] = expand(state, horizon, [building], true);
+            if (!next) break;
+            next.net = state.net + value(next, horizon);
+            cost += next.price;
+            apply(next, 1);
+            applied.push(next);
+            state = next;
+            yield;
+          }
+          if (applied.length !== count) continue;
+          for (const upgrade of targets) {
+            if (upgrade.unlock.count !== targets[0].unlock.count) break;
+            const [last] = expand(state, horizon, [upgrade]);
+            if (!last) continue;
+            const gains = last.rates.map((rate, i) => rate - base[i]);
+            const deficit = last.price - applied.reduce((sum, step) => sum + value(step, last.wait), 0);
+            last.time = reach(ends, gains, last.wait, deficit);
+            last.bundle = {building: building.item, count, cost: cost + last.price,
+              gain: gains[ends.findIndex(end => end > last.wait)]};
+            completed.push(last);
+          }
+        } finally {
+          for (const step of applied) apply(step, -1);
+        }
+      }
+      return completed;
+    }
+    const packages = yield* bundles();
     // 每层最多展开五条不同路线，避免搜索量随深度指数增长。
-    const searchStart = performance.now();
-    const deadline = searchStart + 35;
     let reason = '无可继续路线';
-    let layer = roots, searched = 0;
-    for (let depth = 1; depth <= depthLimit && layer.length; depth++) {
-      searched = depth;
+    let layer = roots.concat(packages), searched = 0;
+    for (let level = 1; level <= maxDepth && layer.length; level++) {
+      searched = level;
       const unique = new Map();
       for (const step of layer) {
         if (step.wait >= horizon) continue;
@@ -206,13 +250,13 @@
         const previous = unique.get(step.key);
         if (!previous || step.net > previous.net) unique.set(step.key, step);
       }
-      if (depth === depthLimit) {
+      if (level === maxDepth) {
         reason = '达到深度上限';
         break;
       }
       if (!unique.size) break;
       if (performance.now() >= deadline) {
-        reason = '达到 35ms 时限';
+        reason = '达到 1000ms 时限';
         break;
       }
       const viable = [...unique.values()].sort((a, b) => b.net - a.net);
@@ -223,14 +267,14 @@
         if (step.upgrade) return false;
         const owned = step.item.amount + step.ids.filter(id => id === 'b' + step.item.id).length;
         return options.some(({unlock}) => unlock?.id === step.item.id &&
-          unlock.count >= owned && unlock.count - owned < depthLimit - depth);
+          unlock.count >= owned && unlock.count - owned < maxDepth - level);
       });
       if (nearTier) paths.add(nearTier);
       layer = [];
       rateCache.clear();
       for (const state of paths) {
         if (performance.now() >= deadline) {
-          reason = '达到 35ms 时限';
+          reason = '达到 1000ms 时限';
           layer = [];
           break;
         }
@@ -239,12 +283,13 @@
         for (const step of route) apply(step, 1);
         layer.push(...expand(state, horizon));
         for (const step of route) apply(step, -1);
+        yield;
       }
     }
     const searchMs = performance.now() - searchStart;
     // 有限搜索可能漏掉一笔可以提前回本的低价投资。逐个检查能否更早买到目标。
     let shortcut;
-    if (winner.first.wait > 0 && depthLimit >= 2) {
+    if (winner.first.wait > 0 && maxDepth >= 2) {
       const target = options.find(option => option.item === winner.first.item);
       const object = target.upgrade ? target.item : sim.ObjectsById[target.item.id];
       for (const step of roots) {
@@ -268,7 +313,7 @@
         }
       }
     }
-    return { ...winner.first, forecast: {winner, horizon, ends, searched, budget, base, reason, searchMs} };
+    return { ...winner.first, forecast: {winner, horizon, ends, searched, maxDepth, budget, base, reason, searchMs} };
   }
   const localTime = new Intl.DateTimeFormat('sv-SE', {
     year: 'numeric', month: '2-digit', day: '2-digit',
@@ -278,7 +323,7 @@
     return Number.isFinite(new Date(ms).getTime()) ? localTime.format(ms) : '超出日期范围';
   }
   function logForecast(pick, frequency) {
-    const {winner, horizon, ends, searched, budget, base, reason, searchMs} = pick.forecast;
+    const {winner, horizon, ends, searched, maxDepth, budget, base, reason, searchMs} = pick.forecast;
     const route = [];
     for (let node = winner; node.parent; node = node.parent) route.push(node);
     route.reverse();
@@ -287,15 +332,25 @@
     if (pick.wait > 0 && lastWait?.key === key && now - lastWait.at < 10000) return;
     lastWait = pick.wait > 0 ? {key, at: now} : null;
     const name = pick.item.dname || pick.item.name;
+    const combo = route.find(node => node.bundle);
     const generated = Date.now();
     const eta = seconds => timestamp(generated + Math.ceil(seconds) * 1000);
     const action = pick.wait > 0 ? `预计 ${Math.ceil(pick.wait)} 秒后购买` : '立即购买';
     const round = value => Number(value.toPrecision(6));
     console.groupCollapsed(
-      `[AUTO MAX 预测] ${timestamp(generated)} · ${action} ${name} · 路线 ${route.length} 步 · 搜索 ${searched}/${depthLimit} 层 · ${reason}（${searchMs.toFixed(1)}ms）` +
+      `[AUTO MAX 预测] ${timestamp(generated)} · ${action} ${name} · 路线 ${route.length} 步 · 搜索 ${searched}/${maxDepth} 层 · ${reason}（${searchMs.toFixed(1)}ms）` +
+      (combo ? ` · 补齐 ${combo.bundle.count} 座 → ${combo.item.dname || combo.item.name}` : '') +
       (pick.wait > 0 ? ` · 预计执行 ${eta(pick.wait)}` : '')
     );
     try {
+      if (combo) {
+        const {building, count, cost, gain} = combo.bundle;
+        console.log('翻倍组合', {
+          建筑: building.dname || building.name, 补齐数量: count, 升级: combo.item.dname || combo.item.name,
+          总成本: round(cost), 完成后每秒新增收入: round(gain), 预计完成: eta(combo.wait),
+          预计回本: Number.isFinite(combo.time) ? eta(combo.time) : '超出估算范围'
+        });
+      }
       console.log('预测依据', {
         本轮预算: budget, 首项目标价: pick.price, 还差: Math.max(0, pick.price - budget),
         每秒有效点击: round(frequency), 当前每秒收入: round(base[0]),
@@ -320,8 +375,8 @@
       console.groupEnd();
     }
   }
-  // 同步试算。使用建筑副本，禁用试算中的成就、模组回调和糖块计时。
-  function best(budget, automatic, frequency) {
+  // 每次让出主线程前先恢复真实 Game，游戏计时器始终使用真实存档。
+  function* best(budget, automatic, frequency) {
     const sim = Object.assign(Object.create(g), {
       Objects: {}, Upgrades: Object.create(g.Upgrades),
       cookiesPsByType: {}, cookiesMultByType: {},
@@ -342,16 +397,25 @@
     ends.push(Infinity);
     const phases = ends.map((_, i) => Object.fromEntries(buffs.filter(([, b]) =>
       automatic && (!i || b.time / g.fps > ends[i-1]))));
-    try {
-      window.Game = sim;
-      if (window.Game !== sim) throw Error('无法隔离游戏试算');
-      const income = () => phases.map(phase => {
-        sim.buffs = phase;
-        sim.CalculateGains();
-        return sim.cookiesPs * (1 - sim.cpsSucked) + sim.computedMouseCps * frequency;
-      });
-      return plan(sim, options, ends, phases, income, income(), budget, automatic);
-    } finally { window.Game = g; }
+    const income = () => phases.map(phase => {
+      sim.buffs = phase;
+      sim.CalculateGains();
+      return sim.cookiesPs * (1 - sim.cpsSucked) + sim.computedMouseCps * frequency;
+    });
+    let search;
+    while (true) {
+      const slice = performance.now();
+      try {
+        window.Game = sim;
+        if (window.Game !== sim) throw Error('无法隔离游戏试算');
+        search ??= plan(sim, options, ends, phases, income, income(), budget, automatic);
+        do {
+          const result = search.next();
+          if (result.done) return result.value;
+        } while (performance.now() - slice < 8);
+      } finally { window.Game = g; }
+      yield;
+    }
   }
   async function buy(automatic = false) {
     if (running) { stopped = true; return; }
@@ -368,7 +432,18 @@
       while (!stopped && g.buyMode === 1 && !g.promptOn &&
              !g.OnAscend && !g.AscendTimer && window.Game === g) {
         if (g.upgradesToRebuild) g.RebuildUpgrades();
-        const pick = best(Math.min(budget, g.cookies), automatic, frequency);
+        const search = best(Math.min(budget, g.cookies), automatic, frequency);
+        const buildings = g.BuildingsOwned, upgrades = g.UpgradesOwned;
+        const buffs = Object.keys(g.buffs || {}).join('|');
+        let result = search.next();
+        while (!result.done) {
+          await new Promise(resolve => setTimeout(resolve, 0));
+          if (stopped || window.Game !== g || g.buyMode !== 1 || g.promptOn || g.OnAscend ||
+              g.AscendTimer || buildings !== g.BuildingsOwned || upgrades !== g.UpgradesOwned ||
+              buffs !== Object.keys(g.buffs || {}).join('|')) return;
+          result = search.next();
+        }
+        const pick = result.value;
         if (!pick) {
           if (automatic) lastWait = null;
           break;
@@ -395,7 +470,7 @@
         const label = item.dname || item.name;
         purchases.push({实际购买时间: timestamp(Date.now()), 项目: label, 价格: price});
         log.set(label, (log.get(label) || 0) + 1);
-        if (performance.now() - start > 80) {
+        if (performance.now() - start > (automatic ? 8 : 80)) {
           await new Promise(resolve => setTimeout(resolve, 0));
           start = performance.now();
         }
