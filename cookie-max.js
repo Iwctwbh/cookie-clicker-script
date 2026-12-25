@@ -73,6 +73,7 @@
     }
     return Infinity;
   }
+  let depthLimit = 10;
   function candidates(automatic, budget) {
     const options = [], seen = new Set();
     function addUpgrade(item, unlock) {
@@ -91,7 +92,7 @@
       options.push({item, upgrade: false, price: item.getPrice()});
       if (!automatic) continue;
       function upcoming(upgrade, count) {
-        if (count > item.amount && count <= item.amount + 2)
+        if (count > item.amount && count < item.amount + depthLimit)
           addUpgrade(upgrade, {id: item.id, count});
       }
       for (const upgrade of Object.values(item.tieredUpgrades || {}))
@@ -128,6 +129,8 @@
       }
       return total;
     }
+    // 同一层内，购买集合相同的路线共享产量，余额和购买时刻仍各自计算。
+    const rateCache = new Map();
     function expand(state, horizon) {
       const choices = [];
       for (const option of options) {
@@ -141,48 +144,67 @@
         const wait = reach(ends, state.rates, state.at, price - state.balance);
         if (!Number.isFinite(wait) || wait >= horizon) continue;
         const step = {item, upgrade, price, wait};
-        apply(step, 1);
-        const rates = income();
-        apply(step, -1);
+        const ids = [...state.ids, (upgrade ? 'u' : 'b') + item.id].sort();
+        const key = ids.join(',');
+        let rates = rateCache.get(key);
+        if (!rates) {
+          apply(step, 1);
+          rates = income();
+          apply(step, -1);
+          rateCache.set(key, rates);
+        }
         const gains = rates.map((rate, i) => rate - state.rates[i]);
         if (!gains.some((gain, i) => ends[i] > wait && gain > 0 && Number.isFinite(gain))) continue;
         const time = reach(ends, gains, wait, price);
-        choices.push({ ...step, rates, gains, time, first: state.first || step,
+        choices.push({ ...step, ids, key, parent: state, rates, gains, time, first: state.first || step,
           at: wait, balance: Math.max(0, state.balance - price) });
       }
       return choices;
     }
-    const roots = expand({at: 0, rates: base, balance: budget}, Infinity);
+    const roots = expand({at: 0, rates: base, balance: budget, ids: [], net: 0}, Infinity);
     roots.sort((a, b) => a.time - b.time || b.gains.at(-1) - a.gains.at(-1));
     const fastest = roots.find(step => Number.isFinite(step.time));
     if (!automatic || !fastest) return fastest;
     const horizon = Math.max(120, 2 * fastest.time);
     let bestScore = 0, winner = fastest;
-    function search(choices, depth, score) {
-      const viable = choices.filter(step => step.wait < horizon);
-      for (const step of viable) {
-        step.net = score + value(step, horizon);
+    // 每层最多展开五条不同路线，避免搜索量随深度指数增长。
+    const deadline = performance.now() + 35;
+    let layer = roots;
+    for (let depth = 1; depth <= depthLimit && layer.length; depth++) {
+      const unique = new Map();
+      for (const step of layer) {
+        if (step.wait >= horizon) continue;
+        step.net = step.parent.net + value(step, horizon);
         if (step.net > bestScore) {
           bestScore = step.net;
           winner = step.first;
         }
+        const previous = unique.get(step.key);
+        if (!previous || step.net > previous.net) unique.set(step.key, step);
       }
-      if (depth === 3 || !viable.length) return;
-      // 保留高收益、快回本和低价路径，限制每轮试算开销。
-      viable.sort((a, b) => b.net - a.net);
+      if (depth === depthLimit || !unique.size || performance.now() >= deadline) break;
+      const viable = [...unique.values()].sort((a, b) => b.net - a.net);
       const paths = new Set(viable.slice(0, 2));
       paths.add(viable.reduce((a, b) => a.time <= b.time ? a : b));
       paths.add(viable.reduce((a, b) => a.price <= b.price ? a : b));
-      const nearTier = viable.find(step => !step.upgrade && options.some(({unlock}) =>
-        unlock?.id === step.item.id && unlock.count - sim.ObjectsById[unlock.id].amount === 1));
+      const nearTier = viable.find(step => {
+        if (step.upgrade) return false;
+        const owned = step.item.amount + step.ids.filter(id => id === 'b' + step.item.id).length;
+        return options.some(({unlock}) => unlock?.id === step.item.id &&
+          unlock.count >= owned && unlock.count - owned < depthLimit - depth);
+      });
       if (nearTier) paths.add(nearTier);
-      for (const step of paths) {
-        apply(step, 1);
-        search(expand(step, horizon), depth + 1, step.net);
-        apply(step, -1);
+      layer = [];
+      rateCache.clear();
+      for (const state of paths) {
+        if (performance.now() >= deadline) break;
+        const route = [];
+        for (let node = state; node.parent; node = node.parent) route.push(node);
+        for (const step of route) apply(step, 1);
+        layer.push(...expand(state, horizon));
+        for (const step of route) apply(step, -1);
       }
     }
-    search(roots, 1, 0);
     return winner;
   }
   // 同步试算。使用建筑副本，禁用试算中的成就、模组回调和糖块计时。
@@ -283,18 +305,26 @@
     if (performance.now() - since >= 750) clickRate();
     [...Game.shimmers].forEach(shimmer => shimmer.pop());
   }, 0);
-  window.cookieCpsMax = {remove() {
-    stopped = true;
-    setAuto(false);
-    auto.remove();
-    css.remove();
-    clearInterval(timer);
-    document.removeEventListener('click', click, true);
-    if (g.storeBulkButton === bulk) g.storeBulkButton = original;
-    button().textContent = '全部';
-    button().title = '';
-    original.call(g, -1);
-    delete window.cookieCpsMax;
-  }};
+  window.cookieCpsMax = {
+    get depth() { return depthLimit; },
+    set depth(value) {
+      if (!Number.isInteger(value) || value < 1 || value > 30)
+        throw new RangeError('预测步数应为 1 到 30 的整数');
+      depthLimit = value;
+    },
+    remove() {
+      stopped = true;
+      setAuto(false);
+      auto.remove();
+      css.remove();
+      clearInterval(timer);
+      document.removeEventListener('click', click, true);
+      if (g.storeBulkButton === bulk) g.storeBulkButton = original;
+      button().textContent = '全部';
+      button().title = '';
+      original.call(g, -1);
+      delete window.cookieCpsMax;
+    }
+  };
   paint();
 })();
